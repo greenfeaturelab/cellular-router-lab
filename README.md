@@ -1,4 +1,4 @@
-# Cellular Router Lab — Hardware & OpenWrt Engineering (`GreenFeatureGemLab`)
+# Cellular Router Lab — Hardware & OpenWrt Engineering (`GreenFeatureLab`)
 
 Hands-on embedded router reverse-engineering, **OpenWrt `25.12.5`** automation, macOS-safe backup tooling, dual-SoC hardware findings, and empirical benchmarks.
 
@@ -16,11 +16,13 @@ Hands-on embedded router reverse-engineering, **OpenWrt `25.12.5`** automation, 
 
 Hardware routinely lasts a decade, while vendor security support ends after only a few years. That End-of-Life (EOL) gap hits households, schools, medical practices, SMEs, and critical infrastructure (KRITIS) alike—where budgets and procurement cycles cannot replace working infrastructure every 3–5 years.
 
-**`GreenFeatureGemLab`** documents a reproducible *Defense-by-Attack* & open-source enablement approach: audit real hardware & firmware boundaries first, replace unmaintained vendor firmware or lock down attack surfaces with open-source tooling (OpenWrt, DNS-over-HTTPS, firewall segmentation, least-privilege daemons), and verify every improvement with measurable **Before / After** evidence.
+**`GreenFeatureLab`** documents a reproducible *Defense-by-Attack* & open-source enablement approach: audit real hardware & firmware boundaries first, replace unmaintained vendor firmware or lock down attack surfaces with open-source tooling (OpenWrt, DNS-over-HTTPS, firewall segmentation, least-privilege daemons), and verify every improvement with measurable **Before / After** evidence.
+
+* **Standalone Web Pages:** [Module 01 (HH40V)](https://greenfeaturelab.github.io/cellular-router-lab/) · [Module 02 (Askey `RTL0082VW`)](https://greenfeaturelab.github.io/cellular-router-lab/askey-rtl0082vw.html) · **Sister AIOS Project:** [`greenfeaturelab/mygem.aios`](https://github.com/greenfeaturelab/mygem.aios)
 
 ### Verified Before / After Evidence (`Module 01` & `Module 02`)
 
-| Audit / Engineering Target | Before (Stock / Untrimmed) | After (`GreenFeatureGemLab`) |
+| Audit / Engineering Target | Before (Stock / Untrimmed) | After (`GreenFeatureLab`) |
 |---|---|---|
 | **Alcatel HH40V (`ath79` / `MDM9207`)** | Closed stock firmware (`HH40_LI_02.00_09`), `162` forks/10s, no `flow_offloading`, manual APN resets | OpenWrt `25.12.5` via config backup exploit (no UART), `+113%` client throughput (`782 KB/s → 1.67 MB/s`), `~75%` fewer daemon forks (`162 → 41`), DoH + AdBlock-Fast |
 | **Askey `RTL0082VW` (`en751221` / `QT5GA-AX`)** | Closed vendor dual-slot image (`tclinux` without SSH), open `UDP/69` TFTP daemon, `33` idle forks/10s | OpenWrt `main` (`6.18.66`) cold-booting from Slot 0 (`free bootbase`), untouched Slot 1 fallback, `atftpd` auto-stopped (`UDP/69=0`), `-90.9%` idle forks (`33 → 3`), `0` JFFS2 ECC errors |
@@ -33,7 +35,7 @@ Hardware routinely lasts a decade, while vendor security support ends after only
 
 Production-tested **OpenWrt `25.12.5`** (`ath79/generic`) automation suite, macOS-safe backup tooling, dual-SoC hardware findings, and empirical optimization notes for the **Alcatel LinkHub HUB40 / HH40V** (tested on stock firmware `HH40_LI_02.00_09`, commonly sold as Congstar Homespot).
 
-> **Project Website (GitHub Pages):** View the formatted showcase in [`docs/index.html`](docs/index.html) (`https://greenfeaturegemlab.github.io/cellular-router-lab/` once GitHub Pages is enabled for `main` → `/docs`).
+> **Project Website (GitHub Pages):** View the formatted showcase in [`docs/index.html`](docs/index.html) (`https://greenfeaturelab.github.io/cellular-router-lab/` once GitHub Pages is enabled for `main` → `/docs`).
 
 ---
 
