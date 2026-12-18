@@ -237,6 +237,30 @@
       </div>
     </section>
 
+    <h2>Why This Matters &mdash; Closing the EOL Security Gap</h2>
+    <div class="card" style="margin-bottom: 18px;">
+      <p style="margin-top: 0;">
+        Hardware routinely lasts a decade, while vendor security support often stops after only a few years. That End-of-Life (EOL) gap hits households, schools, medical practices, SMEs, and critical infrastructure (KRITIS) alike. <strong>GreenFeatureLab</strong> follows a reproducible <em>Defense-by-Attack</em> workflow: audit firmware &amp; hardware boundaries first, harden with open-source tooling (OpenWrt, DNS-over-HTTPS, firewall segmentation, low-fork daemons), and prove every gain with measurable <strong>Before / After</strong> evidence on isolated lab hardware.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Target</th><th>Before (Stock / Untrimmed)</th><th>After (GreenFeatureLab)</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Alcatel HH40V</strong><br><code>ath79</code> / <code>MDM9207</code></td>
+            <td>Closed stock firmware, <code>162</code> forks/10s, no <code>flow_offloading</code>, manual APN resets</td>
+            <td>OpenWrt <code>25.12.5</code> via backup config exploit (zero UART), <strong><code>+113%</code></strong> client throughput, <strong><code>-75%</code></strong> daemon forks, DoH + AdBlock-Fast</td>
+          </tr>
+          <tr>
+            <td><strong>Askey RTL0082VW</strong><br><code>en751221</code> / <code>QT5GA-AX</code></td>
+            <td>Closed dual-slot image (no SSH), open <code>UDP/69</code> TFTP daemon, <code>33</code> idle forks/10s</td>
+            <td>OpenWrt <code>main</code> (<code>6.18.66</code>) Slot-0 cold boot (<code>free bootbase</code>), untouched Slot-1 fallback, <code>UDP/69=0</code>, <strong><code>-90.9%</code></strong> idle forks (<code>33 &rarr; 3</code>), <code>0</code> JFFS2 ECC errors</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
     <h2>Dual-SoC Hardware Findings</h2>
     <div class="grid-2">
       <div class="card">
