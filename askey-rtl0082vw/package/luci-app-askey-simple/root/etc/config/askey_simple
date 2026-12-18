@@ -1,0 +1,2 @@
+config ui 'ui'
+	option expert_mode '0'

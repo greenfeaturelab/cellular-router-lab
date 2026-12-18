@@ -1,0 +1,191 @@
+#!/bin/sh
+
+# --- 1. System (HH40V Preset) ---
+uci -q set system.@system[0].hostname="Askey-OpenWrt"
+uci -q set system.@system[0].timezone="CET-1CEST,M3.5.0,M10.5.0/3"
+uci -q set system.@system[0].zonename="Europe/Berlin"
+uci -q set system.@system[0].log_size="128"
+uci commit system
+
+# --- 2. Network & Firewall (Quantenna + MDM9635 LTE + Travelmate + Flow Offloading) ---
+uci -q set firewall.@defaults[0].flow_offloading="1"
+uci -q set firewall.@defaults[0].flow_offloading_hw="0"
+
+# Quantenna management alias 1.1.1.1/24 on br-lan (inside lan firewall zone!)
+uci -q set network.qtn=interface
+uci -q set network.qtn.proto="static"
+uci -q set network.qtn.device="br-lan"
+uci -q set network.qtn.ipaddr="1.1.1.1"
+uci -q set network.qtn.netmask="255.255.255.0"
+uci -q del_list firewall.@zone[0].network="qtn"
+uci -q add_list firewall.@zone[0].network="qtn"
+
+# LTE MDM9635 cdc_ether interface (usb0 -> 192.168.225.1) in wan zone
+uci -q delete network.lte
+uci -q set network.LTE=interface
+uci -q set network.LTE.proto="static"
+uci -q set network.LTE.device="usb0"
+uci -q set network.LTE.ipaddr="192.168.225.2"
+uci -q set network.LTE.netmask="255.255.255.0"
+uci -q set network.LTE.gateway="192.168.225.1"
+uci -q set network.LTE.metric="30"
+uci -q set network.LTE.auto="1"
+uci -q set network.LTE.defaultroute="1"
+uci -q set network.LTE.peerdns="0"
+uci -q delete network.LTE.dns
+uci -q add_list network.LTE.dns="1.0.0.1"
+uci -q add_list network.LTE.dns="8.8.8.8"
+
+# Travelmate WWAN uplink interfaces (ready for USB Wi-Fi stick)
+uci -q set network.trm_wwan=interface
+uci -q set network.trm_wwan.proto="dhcp"
+uci -q set network.trm_wwan.metric="10"
+uci -q set network.trm_wwan6=interface
+uci -q set network.trm_wwan6.device="@trm_wwan"
+uci -q set network.trm_wwan6.proto="dhcpv6"
+
+for net in LTE trm_wwan trm_wwan6; do
+	uci -q del_list firewall.@zone[1].network="$net"
+	uci -q add_list firewall.@zone[1].network="$net"
+done
+
+uci commit network
+uci commit firewall
+
+# --- 3. dnsmasq + DoH (https-dns-proxy: Cloudflare #5053 + Google #5054) ---
+if [ -f /etc/config/https-dns-proxy ]; then
+	uci -q set https-dns-proxy.config.canary_domains_icloud="1"
+	uci -q set https-dns-proxy.config.canary_domains_mozilla="1"
+	uci -q set https-dns-proxy.config.dnsmasq_config_update="*"
+	uci -q set https-dns-proxy.config.force_dns="1"
+	uci -q set https-dns-proxy.config.notrack_dns="1"
+	uci -q set https-dns-proxy.config.force_ip_family="4"
+	uci -q set https-dns-proxy.config.listen_addr="127.0.0.1"
+	uci -q delete https-dns-proxy.config.force_dns_port
+	uci -q add_list https-dns-proxy.config.force_dns_port="53"
+	uci -q add_list https-dns-proxy.config.force_dns_port="853"
+	uci -q delete https-dns-proxy.config.force_dns_src_interface
+	uci -q add_list https-dns-proxy.config.force_dns_src_interface="lan"
+
+	# Replace default resolvers with exact HH40V Cloudflare #5053 + Google #5054
+	while uci -q delete https-dns-proxy.@https-dns-proxy[0]; do :; done
+	s1=$(uci add https-dns-proxy https-dns-proxy)
+	uci set https-dns-proxy."$s1".bootstrap_dns="1.0.0.1,9.9.9.9,2606:4700:4700::1111,2606:4700:4700::1001"
+	uci set https-dns-proxy."$s1".resolver_url="https://cloudflare-dns.com/dns-query"
+	uci set https-dns-proxy."$s1".listen_port="5053"
+	s2=$(uci add https-dns-proxy https-dns-proxy)
+	uci set https-dns-proxy."$s2".bootstrap_dns="8.8.8.8,8.8.4.4,2001:4860:4860::8888,2001:4860:4860::8844"
+	uci set https-dns-proxy."$s2".resolver_url="https://dns.google/dns-query"
+	uci set https-dns-proxy."$s2".listen_port="5054"
+	uci commit https-dns-proxy
+fi
+
+uci -q set dhcp.@dnsmasq[0].cachesize="4000"
+uci -q set dhcp.@dnsmasq[0].noresolv="1"
+uci -q set dhcp.@dnsmasq[0].localservice="1"
+uci -q set dhcp.@dnsmasq[0].ednspacket_max="1232"
+uci -q delete dhcp.@dnsmasq[0].server
+uci -q add_list dhcp.@dnsmasq[0].server="/mask.icloud.com/"
+uci -q add_list dhcp.@dnsmasq[0].server="/mask-h2.icloud.com/"
+uci -q add_list dhcp.@dnsmasq[0].server="/use-application-dns.net/"
+uci -q add_list dhcp.@dnsmasq[0].server="127.0.0.1#5053"
+uci -q add_list dhcp.@dnsmasq[0].server="127.0.0.1#5054"
+uci commit dhcp
+
+# --- 4. adblock-fast (HH40V Preset: Hagezi Pro + AdAway + Yoyo, force_dns=1) ---
+if [ -f /etc/config/adblock-fast ]; then
+	uci -q set adblock-fast.config.enabled="1"
+	uci -q set adblock-fast.config.dns="dnsmasq.servers"
+	uci -q set adblock-fast.config.canary_domains_icloud="0"
+	uci -q set adblock-fast.config.canary_domains_mozilla="0"
+	uci -q set adblock-fast.config.download_allow_insecure="1"
+	uci -q set adblock-fast.config.force_dns="1"
+	uci -q set adblock-fast.config.parallel_downloads="8"
+	uci -q set adblock-fast.config.verbosity="2"
+	uci -q delete adblock-fast.config.force_dns_port
+	uci -q add_list adblock-fast.config.force_dns_port="53"
+	uci -q add_list adblock-fast.config.force_dns_port="853"
+	uci -q del_list adblock-fast.config.allowed_domain="cdn.jsdelivr.net"
+	uci -q add_list adblock-fast.config.allowed_domain="cdn.jsdelivr.net"
+
+	# Enable Hagezi Pro, AdAway, Yoyo (disable others)
+	i=0
+	found_hagezi=0; found_adaway=0; found_yoyo=0
+	while name="$(uci -q get adblock-fast.@file_url[$i].name)"; do
+		case "$name" in
+			*Hagezi*Pro*|*hagezi*pro*)
+				uci set adblock-fast.@file_url[$i].enabled="1"; found_hagezi=1 ;;
+			*AdAway*)
+				uci set adblock-fast.@file_url[$i].enabled="1"; found_adaway=1 ;;
+			*Yoyo*|*yoyo*)
+				uci set adblock-fast.@file_url[$i].enabled="1"; found_yoyo=1 ;;
+			*)
+				uci set adblock-fast.@file_url[$i].enabled="0" ;;
+		esac
+		i=$((i + 1))
+	done
+	if [ "$found_hagezi" -eq 0 ]; then
+		s=$(uci add adblock-fast file_url)
+		uci set adblock-fast."$s".name="Hagezi - Pro"
+		uci set adblock-fast."$s".url="https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro-onlydomains.txt"
+		uci set adblock-fast."$s".action="block"
+		uci set adblock-fast."$s".enabled="1"
+	fi
+	if [ "$found_adaway" -eq 0 ]; then
+		s=$(uci add adblock-fast file_url)
+		uci set adblock-fast."$s".name="AdAway - Hosts"
+		uci set adblock-fast."$s".url="https://adaway.org/hosts.txt"
+		uci set adblock-fast."$s".action="block"
+		uci set adblock-fast."$s".enabled="1"
+	fi
+	if [ "$found_yoyo" -eq 0 ]; then
+		s=$(uci add adblock-fast file_url)
+		uci set adblock-fast."$s".name="Yoyo.org - Hosts"
+		uci set adblock-fast."$s".url="https://pgl.yoyo.org/as/serverlist.php?hostformat=hosts&showintro=1&mimetype=plaintext"
+		uci set adblock-fast."$s".action="block"
+		uci set adblock-fast."$s".enabled="1"
+	fi
+	uci commit adblock-fast
+fi
+
+# --- 5. SQM / CAKE (preconfigured for usb0, disabled by default for user tuning) ---
+if [ -f /etc/config/sqm ]; then
+	uci -q set sqm.@queue[0].enabled="0"
+	uci -q set sqm.@queue[0].interface="usb0"
+	uci -q set sqm.@queue[0].download="30000"
+	uci -q set sqm.@queue[0].upload="10000"
+	uci -q set sqm.@queue[0].qdisc="cake"
+	uci -q set sqm.@queue[0].script="piece_of_cake.qos"
+	uci -q set sqm.@queue[0].linklayer="none"
+	uci commit sqm
+fi
+
+# --- 6. Travelmate (installed & configured, disabled until USB Wi-Fi stick is added) ---
+if [ -f /etc/config/travelmate ]; then
+	uci -q set travelmate.global.trm_enabled="0"
+	uci -q set travelmate.global.trm_captive="1"
+	uci -q set travelmate.global.trm_proactive="1"
+	uci -q set travelmate.global.trm_netcheck="1"
+	uci -q set travelmate.global.trm_iface="trm_wwan"
+	uci commit travelmate
+fi
+
+# --- 7. uHTTPd (HTTP + HTTPS via luci-ssl / px5g-mbedtls, no forced redirect) ---
+if [ -f /etc/config/uhttpd ]; then
+	uci -q set uhttpd.main.redirect_https="0"
+	uci commit uhttpd
+fi
+
+# --- 7b. Dropbear strictly on LAN ---
+uci -q set dropbear.@dropbear[0].Interface="lan"
+uci commit dropbear
+
+# --- 8. Enable Askey services ---
+/etc/init.d/mdm9635 enable 2>/dev/null || true
+/etc/init.d/quantenna enable 2>/dev/null || true
+/etc/init.d/askey-apn enable 2>/dev/null || true
+/etc/init.d/askey-failover enable 2>/dev/null || true
+/etc/init.d/https-dns-proxy enable 2>/dev/null || true
+/etc/init.d/adblock-fast enable 2>/dev/null || true
+
+exit 0

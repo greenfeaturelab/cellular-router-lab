@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: MIT
+'use strict';
+
+import { access, popen, readfile } from 'fs';
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+
+function read_cmd(cmd) {
+	let fd = popen(cmd, 'r');
+	if (!fd) return '';
+	let out = fd.read('all') ?? '';
+	fd.close();
+	return trim(out);
+}
+
+function parse_kv_file(path) {
+	let res = {};
+	let content = readfile(path);
+	if (!content) return res;
+	for (let line in split(content, '\n')) {
+		let idx = index(line, '=');
+		if (idx > 0) {
+			let k = trim(substr(line, 0, idx));
+			let v = trim(substr(line, idx + 1));
+			res[k] = v;
+		}
+	}
+	return res;
+}
+
+function valid_channel_5g(ch) {
+	return (ch in ['36', '40', '44', '48', '52', '56', '60', '64', '100', '104', '108', '112', '116', '120', '124', '128', '132', '136', '140']);
+}
+
+function valid_channel_2g(ch) {
+	return (ch in ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13']);
+}
+
+function get_qtn_live() {
+	let out = {
+		rpc_ready: false,
+		wifi5g_status: 'Starting',
+		wifi5g_ssid: '',
+		wifi5g_channel: '',
+		wifi2g_status: 'Starting',
+		wifi2g_ssid: '',
+		wifi2g_channel: '',
+		assoc_5g: 0,
+		assoc_2g: 0
+	};
+	if (!access('/usr/bin/qcsapi', 'x')) return out;
+	let fw = read_cmd('/usr/bin/qcsapi get_firmware_version 2>/dev/null');
+	if (!fw || match(fw, /error|fail|refused/i)) return out;
+
+	out.rpc_ready = true;
+	out.wifi5g_status = read_cmd('/usr/bin/qcsapi get_status wifi0_0 2>/dev/null') || 'Down';
+	out.wifi5g_ssid = read_cmd('/usr/bin/qcsapi get_ssid wifi0_0 2>/dev/null');
+	out.wifi5g_channel = read_cmd('/usr/bin/qcsapi get_channel wifi0_0 2>/dev/null');
+	out.wifi2g_status = read_cmd('/usr/bin/qcsapi get_status wifi2_0 2>/dev/null') || 'Down';
+	out.wifi2g_ssid = read_cmd('/usr/bin/qcsapi get_ssid wifi2_0 2>/dev/null');
+	out.wifi2g_channel = read_cmd('/usr/bin/qcsapi get_channel wifi2_0 2>/dev/null');
+
+	let a5 = read_cmd('/usr/bin/qcsapi get_count_assoc wifi0_0 2>/dev/null');
+	let a2 = read_cmd('/usr/bin/qcsapi get_count_assoc wifi2_0 2>/dev/null');
+	if (match(a5, /^[0-9]+$/)) out.assoc_5g = int(a5);
+	if (match(a2, /^[0-9]+$/)) out.assoc_2g = int(a2);
+	return out;
+}
+
+function get_clients() {
+	let by_mac = {};
+	let leases = readfile('/tmp/dhcp.leases');
+	if (leases) {
+		for (let line in split(leases, '\n')) {
+			let parts = split(trim(line), /\s+/);
+			if (length(parts) >= 4) {
+				let mac = lc(parts[1]);
+				by_mac[mac] = {
+					mac: mac,
+					ip: parts[2],
+					hostname: (parts[3] == '*') ? 'Gerät' : parts[3],
+					source: 'DHCP',
+					online: false
+				};
+			}
+		}
+	}
+
+	let arp = readfile('/proc/net/arp');
+	if (arp) {
+		let lines = split(arp, '\n');
+		for (let i = 1; i < length(lines); i++) {
+			let parts = split(trim(lines[i]), /\s+/);
+			if (length(parts) >= 6) {
+				let ip = parts[0];
+				let flags = parts[2];
+				let mac = lc(parts[3]);
+				let dev = parts[5];
+				if (mac == '00:00:00:00:00:00' || ip == '1.1.1.1' || ip == '1.1.1.2' || dev == 'usb0')
+					continue;
+				let is_up = (flags != '0x0');
+				if (exists(by_mac, mac)) {
+					by_mac[mac].online = is_up;
+					by_mac[mac].dev = dev;
+				} else if (is_up) {
+					by_mac[mac] = {
+						mac: mac,
+						ip: ip,
+						hostname: 'Statisch',
+						source: 'ARP',
+						dev: dev,
+						online: true
+					};
+				}
+			}
+		}
+	}
+
+	let list = [];
+	for (let mac, item in by_mac) {
+		push(list, item);
+	}
+	return list;
+}
+
+const methods = {
+	getStatus: {
+		call: function() {
+			let u = cursor();
+			let ub = connect();
+
+			let sys_info = ub ? (ub.call('system', 'info') ?? {}) : {};
+			let sys_board = ub ? (ub.call('system', 'board') ?? {}) : {};
+			let lte_net = ub ? (ub.call('network.interface.LTE', 'status') ?? {}) : {};
+			let wan_net = ub ? (ub.call('network.interface.wan', 'status') ?? {}) : {};
+			if (ub) ub.disconnect();
+
+			let apn = parse_kv_file('/tmp/askey_apn_status.txt');
+			let lte_ctl = parse_kv_file('/tmp/askey_lte_ctl_status');
+			let failover = parse_kv_file('/tmp/askey_failover_status');
+
+			let dns_noresolv = u.get('dhcp', '@dnsmasq[0]', 'noresolv') == '1';
+			let doh_running = (system('pidof https-dns-proxy >/dev/null 2>&1') == 0);
+
+			let lte_ip = '';
+			if (type(lte_net['ipv4-address']) == 'array' && length(lte_net['ipv4-address']) > 0)
+				lte_ip = lte_net['ipv4-address'][0].address ?? '';
+
+			let wan_ip = '';
+			if (type(wan_net['ipv4-address']) == 'array' && length(wan_net['ipv4-address']) > 0)
+				wan_ip = wan_net['ipv4-address'][0].address ?? '';
+
+			return {
+				system: {
+					hostname: sys_board.hostname ?? 'Askey-OpenWrt',
+					model: sys_board.model ?? 'Askey RTL0082VW',
+					kernel: sys_board.kernel ?? '',
+					uptime: sys_info.uptime ?? 0,
+					load: sys_info.load ?? [0, 0, 0],
+					mem_total: sys_info.memory?.total ?? 0,
+					mem_free: sys_info.memory?.free ?? 0,
+					expert_mode: (u.get('askey_simple', 'ui', 'expert_mode') == '1')
+				},
+				wifi: {
+					enabled: (u.get('quantenna', 'global', 'enabled') != '0'),
+					region: u.get('quantenna', 'global', 'region') ?? 'eu',
+					ssid_5g: u.get('quantenna', 'global', 'ssid_5g') ?? 'Askey-OpenWrt-5G',
+					ssid_2g: u.get('quantenna', 'global', 'ssid_2g') ?? 'Askey-OpenWrt-2G',
+					key: u.get('quantenna', 'global', 'key') ?? '',
+					channel_5g: u.get('quantenna', 'global', 'channel_5g') ?? '36',
+					bw_5g: u.get('quantenna', 'global', 'bw_5g') ?? '80',
+					channel_2g: u.get('quantenna', 'global', 'channel_2g') ?? '6',
+					bw_2g: u.get('quantenna', 'global', 'bw_2g') ?? '20',
+					live: get_qtn_live()
+				},
+				lte: {
+					enabled: !access('/etc/askey/lte_disabled'),
+					manual_off: !!access('/etc/askey/lte_manual_off'),
+					force_lte: !!access('/tmp/askey_force_lte'),
+					up: !!lte_net.up,
+					ip: lte_ip,
+					wan_up: !!wan_net.up,
+					wan_ip: wan_ip,
+					sim_result: apn.RESULT ?? apn.STATUS ?? 'UNKNOWN',
+					operator: apn.OPERATOR ?? '',
+					country: apn.COUNTRY ?? '',
+					active_apn: apn.ACTIVE_APN ?? '',
+					cops: apn.COPS ?? '',
+					cfun: lte_ctl.AT_CFUN ?? '',
+					failover_active: failover.LTE_ACTIVE ?? ''
+				},
+				protection: {
+					adblock: (u.get('adblock-fast', 'config', 'enabled') == '1'),
+					doh: (dns_noresolv && doh_running),
+					doh_running: doh_running,
+					flow_offloading: (u.get('firewall', '@defaults[0]', 'flow_offloading') == '1')
+				},
+				clients: get_clients()
+			};
+		}
+	},
+
+	setWifi: {
+		args: {
+			enabled: true,
+			ssid_5g: '',
+			ssid_2g: '',
+			key: '',
+			channel_5g: '36',
+			bw_5g: '80',
+			channel_2g: '6',
+			bw_2g: '20'
+		},
+		call: function(req) {
+			let a = req.args;
+			let enabled = a.enabled ? '1' : '0';
+			let ssid5 = trim('' + (a.ssid_5g ?? ''));
+			let ssid2 = trim('' + (a.ssid_2g ?? ''));
+			let key = '' + (a.key ?? '');
+			let ch5 = '' + (a.channel_5g ?? '36');
+			let bw5 = '' + (a.bw_5g ?? '80');
+			let ch2 = '' + (a.channel_2g ?? '6');
+			let bw2 = '' + (a.bw_2g ?? '20');
+
+			if (length(ssid5) < 1 || length(ssid5) > 32)
+				return { ok: false, error: '5 GHz SSID muss 1–32 Zeichen lang sein.' };
+			if (length(ssid2) < 1 || length(ssid2) > 32)
+				return { ok: false, error: '2,4 GHz SSID muss 1–32 Zeichen lang sein.' };
+			if (length(key) < 8 || length(key) > 63)
+				return { ok: false, error: 'WLAN-Passwort muss 8–63 Zeichen lang sein.' };
+			if (!valid_channel_5g(ch5)) ch5 = '36';
+			if (!(bw5 in ['20', '40', '80'])) bw5 = '80';
+			if (!valid_channel_2g(ch2)) ch2 = '6';
+			if (!(bw2 in ['20', '40'])) bw2 = '20';
+
+			let u = cursor();
+			u.set('quantenna', 'global', 'enabled', enabled);
+			u.set('quantenna', 'global', 'ssid_5g', ssid5);
+			u.set('quantenna', 'global', 'ssid_2g', ssid2);
+			u.set('quantenna', 'global', 'key', key);
+			u.set('quantenna', 'global', 'channel_5g', ch5);
+			u.set('quantenna', 'global', 'bw_5g', bw5);
+			u.set('quantenna', 'global', 'channel_2g', ch2);
+			u.set('quantenna', 'global', 'bw_2g', bw2);
+			u.commit('quantenna');
+
+			system('/etc/init.d/quantenna reload >/dev/null 2>&1 &');
+			return { ok: true };
+		}
+	},
+
+	setLte: {
+		args: { action: '' },
+		call: function(req) {
+			let act = req.args.action;
+			if (act == 'on') {
+				system('/usr/bin/askey-lte-ctl on >/dev/null 2>&1 &');
+			} else if (act == 'off') {
+				system('/usr/bin/askey-lte-ctl off >/dev/null 2>&1 &');
+			} else if (act == 'toggle_force') {
+				system('/usr/bin/askey-lte-ctl dispatch 3 >/dev/null 2>&1 &');
+			} else if (act == 'auto_apn') {
+				system('/usr/bin/askey-auto-apn >/dev/null 2>&1 &');
+			} else {
+				return { ok: false, error: 'Unbekannte LTE-Aktion.' };
+			}
+			return { ok: true };
+		}
+	},
+
+	setProtection: {
+		args: {
+			adblock: true,
+			doh: true,
+			flow_offloading: true
+		},
+		call: function(req) {
+			let a = req.args;
+			let u = cursor();
+
+			if (type(a.adblock) == 'bool') {
+				u.set('adblock-fast', 'config', 'enabled', a.adblock ? '1' : '0');
+				u.commit('adblock-fast');
+				system(a.adblock
+					? '/etc/init.d/adblock-fast restart >/dev/null 2>&1 &'
+					: '/etc/init.d/adblock-fast stop >/dev/null 2>&1 &');
+			}
+
+			if (type(a.doh) == 'bool') {
+				if (a.doh) {
+					u.set('dhcp', '@dnsmasq[0]', 'noresolv', '1');
+					u.commit('dhcp');
+					system('/etc/init.d/https-dns-proxy start >/dev/null 2>&1 &');
+				} else {
+					u.set('dhcp', '@dnsmasq[0]', 'noresolv', '0');
+					u.commit('dhcp');
+					system('/etc/init.d/https-dns-proxy stop >/dev/null 2>&1 &');
+				}
+				system('/etc/init.d/dnsmasq reload >/dev/null 2>&1 &');
+			}
+
+			if (type(a.flow_offloading) == 'bool') {
+				u.set('firewall', '@defaults[0]', 'flow_offloading', a.flow_offloading ? '1' : '0');
+				u.commit('firewall');
+				system('/etc/init.d/firewall reload >/dev/null 2>&1 &');
+			}
+
+			return { ok: true };
+		}
+	},
+
+	setExpertMode: {
+		args: { enabled: false },
+		call: function(req) {
+			let u = cursor();
+			if (!u.get('askey_simple', 'ui'))
+				u.set('askey_simple', 'ui', 'ui');
+			u.set('askey_simple', 'ui', 'expert_mode', req.args.enabled ? '1' : '0');
+			u.commit('askey_simple');
+			return { ok: true };
+		}
+	},
+
+	reboot: {
+		call: function() {
+			system('(sleep 1; /sbin/reboot) >/dev/null 2>&1 &');
+			return { ok: true };
+		}
+	}
+};
+
+return { 'luci.askey_simple': methods };

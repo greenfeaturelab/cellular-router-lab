@@ -1,0 +1,249 @@
+#!/bin/sh
+# Button & CLI controller for Askey RTL0082VW LTE cellular radio (MDM9635 AT+CFUN=4/1)
+# Supports manual lock, 45s auto-failover, 2x night mode, 3x force-LTE (metric 5), 4x reset.
+
+STATE_FLAG="/etc/askey/lte_disabled"
+MANUAL_OFF_FLAG="/etc/askey/lte_manual_off"
+FORCE_LTE_FLAG="/tmp/askey_force_lte"
+STATUS_FILE="/tmp/askey_lte_ctl_status"
+LOCK_FILE="/var/lock/askey-lte-ctl.flock"
+AT_USB_IF="/sys/bus/usb/devices/2-1:1.3"
+
+log_msg() {
+    logger -t askey-lte-ctl "$1"
+    echo "[$(date "+%Y-%m-%d %H:%M:%S")] $1"
+}
+
+find_at_dev() {
+    local tty_dir dev_name
+    tty_dir="$(ls -d "$AT_USB_IF"/ttyUSB*/tty/ttyUSB* 2>/dev/null | head -n 1)"
+    if [ -z "$tty_dir" ] && [ -d "$AT_USB_IF" ]; then
+        echo "05c6 9025" > /sys/bus/usb-serial/drivers/option1/new_id 2>/dev/null || true
+        sleep 2
+        tty_dir="$(ls -d "$AT_USB_IF"/ttyUSB*/tty/ttyUSB* 2>/dev/null | head -n 1)"
+    fi
+    [ -n "$tty_dir" ] || return 1
+    dev_name="/dev/$(basename "$tty_dir")"
+    [ -c "$dev_name" ] || return 1
+    echo "$dev_name"
+}
+
+at_cmd() {
+    local dev="$1"
+    local cmd="$2"
+    local wait_s="${3:-1}"
+    {
+        printf "ATE0\r"
+        sleep 1
+        printf "%s\r" "$cmd"
+        sleep "$wait_s"
+    } | socat -t 1 -T 1 - "$dev,raw,echo=0" 2>/dev/null | tr -d "\r"
+}
+
+write_status() {
+    local state="$1"
+    local cfun="${2:-unknown}"
+    local manual="0"
+    [ -f "$MANUAL_OFF_FLAG" ] && manual="1"
+    cat > "$STATUS_FILE" <<EOF2
+TIME=$(date "+%Y-%m-%d %H:%M:%S")
+LTE_STATE=$state
+LTE_MANUAL_OFF=$manual
+AT_CFUN=$cfun
+EOF2
+}
+
+sync_lte_route() {
+    local mode="$1"
+    local src metric="30"
+    if [ "$mode" = "on" ]; then
+        if [ -f "$FORCE_LTE_FLAG" ]; then
+            metric="5"
+            ip route del default dev usb0 metric 30 2>/dev/null || true
+        else
+            ip route del default dev usb0 metric 5 2>/dev/null || true
+        fi
+        src="$(ip -4 addr show dev usb0 2>/dev/null | sed -n "s/.*inet \([0-9.]*\)\/.*/\1/p" | head -n 1)"
+        if [ -n "$src" ]; then
+            ip route replace default via 192.168.225.1 dev usb0 proto static src "$src" metric "$metric" 2>/dev/null || true
+        else
+            ip route replace default via 192.168.225.1 dev usb0 proto static metric "$metric" 2>/dev/null || true
+        fi
+    else
+        ip route del default dev usb0 metric 5 2>/dev/null || true
+        ip route del default dev usb0 metric 30 2>/dev/null || true
+        ip route del default dev usb0 2>/dev/null || true
+    fi
+}
+
+do_lte_off() {
+    local is_manual="$1"
+    local dev
+    mkdir -p /etc/askey
+    touch "$STATE_FLAG"
+    [ "$is_manual" = "1" ] && touch "$MANUAL_OFF_FLAG"
+
+    uci set network.LTE.auto="1"
+    uci set network.LTE.defaultroute="0"
+    uci set network.LTE.peerdns="0"
+    uci commit network
+    sync_lte_route off
+
+    dev="$(find_at_dev)" || {
+        log_msg "WARNUNG: AT-Port nicht gefunden, nur LTE-Route deaktiviert."
+        write_status "disabled" "no_at_dev"
+        return 0
+    }
+    at_cmd "$dev" "AT+CFUN=4" 2 >/dev/null
+    log_msg "LTE deaktiviert (manual=$is_manual, AT+CFUN=4, defaultroute=0)."
+    write_status "disabled" "4"
+}
+
+do_lte_on() {
+    local is_manual="$1"
+    local dev
+    if [ "$is_manual" = "0" ] && [ -f "$MANUAL_OFF_FLAG" ]; then
+        log_msg "auto-on uebersprungen: LTE ist manuell gesperrt."
+        return 0
+    fi
+    rm -f "$STATE_FLAG" "$MANUAL_OFF_FLAG"
+
+    uci set network.LTE.auto="1"
+    uci set network.LTE.defaultroute="1"
+    uci set network.LTE.peerdns="0"
+    uci commit network
+
+    if [ -x /usr/bin/askey-auto-apn ]; then
+        /usr/bin/askey-auto-apn --prepare >/dev/null 2>&1 || true
+    fi
+
+    dev="$(find_at_dev)" || {
+        ifup LTE 2>/dev/null || true
+        sync_lte_route on
+        write_status "enabled" "no_at_dev"
+        return 0
+    }
+    at_cmd "$dev" "AT+CFUN=1" 2 >/dev/null
+    sleep 2
+    if ! ubus call network.interface.LTE status 2>/dev/null | grep -q "\"up\": true"; then
+        ifup LTE 2>/dev/null || true
+        sleep 2
+    fi
+    sync_lte_route on
+    log_msg "LTE aktiviert (manual=$is_manual, AT+CFUN=1, defaultroute=1)."
+    write_status "enabled" "1"
+}
+
+cmd_status() {
+    local dev cfun="unknown" lte_up="false" state="enabled" manual="0" force="0"
+    [ -f "$STATE_FLAG" ] && state="disabled"
+    [ -f "$MANUAL_OFF_FLAG" ] && manual="1"
+    [ -f "$FORCE_LTE_FLAG" ] && force="1"
+    if dev="$(find_at_dev)"; then
+        cfun="$(at_cmd "$dev" "AT+CFUN?" 1 | grep -oE "\+CFUN: [0-9]+" | head -n 1 || echo unknown)"
+    fi
+    lte_up="$(ubus call network.interface.LTE status 2>/dev/null | jsonfilter -e "@.up" || echo false)"
+    echo "LTE_STATE=$state MANUAL_OFF=$manual FORCE_LTE=$force LTE_IF_UP=$lte_up $cfun"
+    [ -f "$STATUS_FILE" ] && cat "$STATUS_FILE"
+}
+
+has_primary_uplink() {
+    if ubus call network.interface.trm_wwan status 2>/dev/null | grep -q "\"up\": true"; then
+        return 0
+    fi
+    if ubus call network.interface.wan status 2>/dev/null | grep -q "\"up\": true"; then
+        return 0
+    fi
+    return 1
+}
+
+if [ "${1:-}" = "dispatch" ] && [ "${2:-0}" = "2" ]; then
+    log_msg "Button 2x: LED-Nachtmodus umschalten."
+    exit 0
+fi
+
+TOGGLE_LOCK="/var/lock/askey-lte-toggle.flock"
+case "${1:-toggle}" in
+    toggle-btn|dispatch)
+        exec 8>"$TOGGLE_LOCK"
+        flock -n 8 || exit 0
+        ;;
+    toggle|on|off|auto-on|auto-off)
+        exec 8>"$TOGGLE_LOCK"
+        _i=0
+        while ! flock -n 8; do
+            _i=$((_i + 1))
+            [ "$_i" -ge 15 ] && exit 1
+            sleep 1
+        done
+        ;;
+esac
+
+exec 9>"$LOCK_FILE"
+_i=0
+while ! flock -n 9; do
+    _i=$((_i + 1))
+    [ "$_i" -ge 15 ] && exit 1
+    sleep 1
+done
+
+do_toggle_standard() {
+    if [ -f "$STATE_FLAG" ]; then
+        do_lte_on 1
+    else
+        do_lte_off 1
+    fi
+}
+
+do_force_lte_toggle() {
+    if [ ! -f "$FORCE_LTE_FLAG" ]; then
+        touch "$FORCE_LTE_FLAG"
+        log_msg "Button 3x: Master-Override LTE EIN (metric 5)."
+        if [ -f "$STATE_FLAG" ]; then
+            do_lte_on 1
+        else
+            rm -f "$MANUAL_OFF_FLAG"
+            sync_lte_route on
+        fi
+    else
+        rm -f "$FORCE_LTE_FLAG"
+        log_msg "Button 3x: Master-Override LTE AUS."
+        if has_primary_uplink; then
+            do_lte_off 0
+        else
+            sync_lte_route on
+        fi
+    fi
+}
+
+do_reset_defaults() {
+    rm -f "$FORCE_LTE_FLAG" "$MANUAL_OFF_FLAG"
+    log_msg "Button 4x: Reset aller Flags auf Standard."
+    if has_primary_uplink; then
+        [ -f "$STATE_FLAG" ] || do_lte_off 0
+    else
+        if [ -f "$STATE_FLAG" ]; then
+            do_lte_on 0
+        else
+            sync_lte_route on
+        fi
+    fi
+}
+
+case "${1:-toggle}" in
+    toggle|toggle-btn) do_toggle_standard ;;
+    dispatch)
+        case "${2:-1}" in
+            1) do_toggle_standard ;;
+            3) do_force_lte_toggle ;;
+            4) do_reset_defaults ;;
+            *) log_msg "Button ${2:-?}x: ignoriert." ;;
+        esac
+        ;;
+    on) do_lte_on 1 ;;
+    off) do_lte_off 1 ;;
+    auto-on) do_lte_on 0 ;;
+    auto-off) do_lte_off 0 ;;
+    status) cmd_status ;;
+    *) echo "Usage: $0 {toggle|dispatch <1..4>|on|off|auto-on|auto-off|status}" >&2; exit 1 ;;
+esac

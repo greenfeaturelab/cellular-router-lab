@@ -1,0 +1,183 @@
+#!/bin/sh /etc/rc.common
+START=95
+STOP=10
+
+LOG=/tmp/quantenna-boot.log
+
+qlog() {
+	echo "[quantenna $(date +%H:%M:%S)] $*" >> "$LOG"
+	logger -t quantenna "$*"
+}
+
+apply_wifi_config() {
+	local enabled region ssid_5g ssid_2g key ch5 bw5 ch2 bw2
+	enabled="$(uci -q get quantenna.global.enabled || echo 1)"
+	region="$(uci -q get quantenna.global.region || echo eu)"
+	ssid_5g="$(uci -q get quantenna.global.ssid_5g || echo Askey-OpenWrt-5G)"
+	ssid_2g="$(uci -q get quantenna.global.ssid_2g || echo Askey-OpenWrt-2G)"
+	key="$(uci -q get quantenna.global.key || echo openwrt1234)"
+	ch5="$(uci -q get quantenna.global.channel_5g || echo 36)"
+	bw5="$(uci -q get quantenna.global.bw_5g || echo 80)"
+	ch2="$(uci -q get quantenna.global.channel_2g || echo 6)"
+	bw2="$(uci -q get quantenna.global.bw_2g || echo 20)"
+
+	if [ "$enabled" != "1" ]; then
+		qcsapi rfenable all 0 >> "$LOG" 2>&1 || true
+		qlog "Wi-Fi disabled via UCI"
+		return 0
+	fi
+
+	# Disable VLAN tagging so wireless clients bridge untagged directly to OpenWrt br-lan
+	qcsapi vlan_config wifi0_0 disable >> "$LOG" 2>&1 || true
+	qcsapi vlan_config wifi2_0 disable >> "$LOG" 2>&1 || true
+
+	# Set regulatory region and disable SCS auto-channel hopping so chosen channels hold
+	qcsapi set_regulatory_region wifi0_0 "$region" >> "$LOG" 2>&1 || true
+	qcsapi set_regulatory_region wifi2_0 "$region" >> "$LOG" 2>&1 || true
+
+	# Enable RF on both radios
+	qcsapi rfenable all 1 >> "$LOG" 2>&1 || true
+	qcsapi rfenable wifi0_0 1 >> "$LOG" 2>&1 || true
+	qcsapi rfenable wifi2_0 1 >> "$LOG" 2>&1 || true
+
+	# Configure 5 GHz (wifi0_0)
+	qcsapi set_SSID wifi0_0 "$ssid_5g" >> "$LOG" 2>&1 || true
+	qcsapi set_beacon_type wifi0_0 11i >> "$LOG" 2>&1 || true
+	qcsapi set_WPA_authentication_mode wifi0_0 PSKAuthentication >> "$LOG" 2>&1 || true
+	qcsapi set_WPA_encryption_modes wifi0_0 AESEncryption >> "$LOG" 2>&1 || true
+	qcsapi set_key_passphrase wifi0_0 0 "$key" >> "$LOG" 2>&1 || true
+	qcsapi set_channel wifi0_0 "$ch5" >> "$LOG" 2>&1 || true
+	qcsapi set_bw wifi0_0 "$bw5" >> "$LOG" 2>&1 || true
+	qcsapi apply_security_config wifi0_0 >> "$LOG" 2>&1 || true
+	qcsapi enable_interface wifi0_0 1 >> "$LOG" 2>&1 || true
+
+	# Configure 2.4 GHz (wifi2_0)
+	qcsapi set_SSID wifi2_0 "$ssid_2g" >> "$LOG" 2>&1 || true
+	qcsapi set_beacon_type wifi2_0 11i >> "$LOG" 2>&1 || true
+	qcsapi set_WPA_authentication_mode wifi2_0 PSKAuthentication >> "$LOG" 2>&1 || true
+	qcsapi set_WPA_encryption_modes wifi2_0 AESEncryption >> "$LOG" 2>&1 || true
+	qcsapi set_key_passphrase wifi2_0 0 "$key" >> "$LOG" 2>&1 || true
+	qcsapi set_channel wifi2_0 "$ch2" >> "$LOG" 2>&1 || true
+	qcsapi set_bw wifi2_0 "$bw2" >> "$LOG" 2>&1 || true
+	qcsapi apply_security_config wifi2_0 >> "$LOG" 2>&1 || true
+	qcsapi enable_interface wifi2_0 1 >> "$LOG" 2>&1 || true
+
+	local st5 st2 s5 s2 c5 c2
+	st5="$(qcsapi get_status wifi0_0 2>/dev/null | tr -d "\r\n")"
+	st2="$(qcsapi get_status wifi2_0 2>/dev/null | tr -d "\r\n")"
+	s5="$(qcsapi get_ssid wifi0_0 2>/dev/null | tr -d "\r\n")"
+	s2="$(qcsapi get_ssid wifi2_0 2>/dev/null | tr -d "\r\n")"
+	c5="$(qcsapi get_channel wifi0_0 2>/dev/null | tr -d "\r\n")"
+	c2="$(qcsapi get_channel wifi2_0 2>/dev/null | tr -d "\r\n")"
+	qlog "AP ready: wifi0_0=[$st5 ssid=$s5 ch=$c5] wifi2_0=[$st2 ssid=$s2 ch=$c2]"
+
+	if [ "$st5" = "Up" ] || [ "$st2" = "Up" ]; then
+		echo 1 > /tmp/quantenna_wifi_up
+		killall atftpd 2>/dev/null || true
+	fi
+}
+
+boot_qtn_bg() {
+	rm -f /tmp/quantenna_wifi_up
+	echo "[quantenna] starting at $(date)" > "$LOG"
+	mkdir -p /tmp/qtn
+	cp -f /opt/qtn/qtn/u-boot.bin /opt/qtn/qtn/csmd.json /tmp/qtn/ 2>/dev/null || true
+
+	if [ ! -s /tmp/qtn/pearl-linux.lzma.img ]; then
+		local slave_idx MTDDEV
+		slave_idx="$(awk -F: "/\"tclinux_slave\"/{gsub(/^mtd/,\"\",\$1); print \$1; exit}" /proc/mtd 2>/dev/null)"
+		MTDDEV="/dev/mtdblock${slave_idx:-4}"
+		if [ ! -b "$MTDDEV" ] && [ -b /dev/mtdblock3 ]; then
+			MTDDEV=/dev/mtdblock3
+		fi
+		if [ -b "$MTDDEV" ]; then
+			# Stock 0.1.4 verbatim uImage + 8128B trailer (9,105,348 bytes @ 16623259)
+			dd if="$MTDDEV" bs=4096 skip=4058 count=2225 2>/dev/null \
+				| tail -c +1692 | head -c 9105348 > /tmp/qtn/pearl-linux.lzma.img
+			MAGIC=$(hexdump -n 4 -e "4/1 \"%02x\"" /tmp/qtn/pearl-linux.lzma.img 2>/dev/null)
+			if [ "$MAGIC" != "27051956" ]; then
+				dd if="$MTDDEV" bs=4096 skip=3968 count=2225 2>/dev/null \
+					| tail -c +2375 | head -c 9093169 > /tmp/qtn/pearl-linux.lzma.img
+				MAGIC=$(hexdump -n 4 -e "4/1 \"%02x\"" /tmp/qtn/pearl-linux.lzma.img 2>/dev/null)
+			fi
+			qlog "extracted pearl-linux.lzma.img from $MTDDEV magic=$MAGIC size=$(wc -c < /tmp/qtn/pearl-linux.lzma.img)"
+		fi
+	fi
+	chmod 755 /tmp/qtn
+	chmod 644 /tmp/qtn/* 2>/dev/null || true
+
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		ip -4 addr show dev br-lan | grep -q "1.1.1.1" && break
+		sleep 1
+	done
+	ip -4 addr show dev br-lan | grep -q "1.1.1.1" || ip addr add 1.1.1.1/24 dev br-lan 2>/dev/null || true
+
+	killall atftpd 2>/dev/null || true
+	atftpd --daemon --port 69 --bind-address 1.1.1.1 /tmp/qtn >> "$LOG" 2>&1
+
+	# Pulse GPIO 21 (WIFI_RST_1) LOW -> HIGH to boot Quantenna QT5GA-AX
+	v=$(io -4 -r 0x1fbf0204 | awk "{gsub(/^0x/,\"\",\$2); print \"0x\"\$2}")
+	io -4 -w 0x1fbf0204 $(printf "0x%08x" $(( (v & ~0x200000) & 0xffffffff )))
+	sleep 1
+	io -4 -w 0x1fbf0204 $(printf "0x%08x" $(( (v | 0x200000) & 0xffffffff )))
+	qlog "GPIO 21 pulsed; waiting for TFTP + QTN RPC..."
+
+	# Wait up to 90s for Quantenna RPC daemon to come online
+	local i=0 fw=""
+	while [ "$i" -lt 90 ]; do
+		fw="$(qcsapi get_firmware_version 2>/dev/null | tr -d "\r\n")"
+		if [ -n "$fw" ] && ! echo "$fw" | grep -qi "error\|fail\|cannot\|refused"; then
+			break
+		fi
+		sleep 2
+		i=$((i + 2))
+	done
+	if [ -z "$fw" ]; then
+		qlog "ERROR: Quantenna RPC did not respond within 90s"
+		return 1
+	fi
+	qlog "QTN RPC online! firmware=$fw (after ${i}s)"
+
+	# Register host identity and pre-startprod config
+	local host_mac region
+	host_mac="$(cat /sys/class/net/br-lan/address 2>/dev/null || echo 02:00:00:00:00:01)"
+	region="$(uci -q get quantenna.global.region || echo eu)"
+
+	qcsapi set_custom_value HW_ID QSR5GA_AX >> "$LOG" 2>&1 || true
+	qcsapi set_custom_value hostIp 1.1.1.1 >> "$LOG" 2>&1 || true
+	qcsapi set_custom_value hostEthAddr "$host_mac" >> "$LOG" 2>&1 || true
+	qcsapi update_config_param global region "$region" >> "$LOG" 2>&1 || true
+
+	local done_flag
+	done_flag="$(qcsapi is_startprod_done 2>/dev/null | tr -d "\r\n")"
+	if [ "$done_flag" != "1" ]; then
+		qlog "starting startprod..."
+		qcsapi startprod >> "$LOG" 2>&1 || true
+		i=0
+		while [ "$i" -lt 60 ]; do
+			done_flag="$(qcsapi is_startprod_done 2>/dev/null | tr -d "\r\n")"
+			[ "$done_flag" = "1" ] && break
+			sleep 2
+			i=$((i + 2))
+		done
+		qlog "is_startprod_done=$done_flag (after ${i}s)"
+	else
+		qlog "startprod already done"
+	fi
+
+	# Wait briefly for both wifi0_0 and wifi2_0 to finish bringup
+	sleep 3
+	apply_wifi_config
+}
+
+start() {
+	boot_qtn_bg &
+}
+
+reload() {
+	apply_wifi_config
+}
+
+stop() {
+	killall atftpd 2>/dev/null || true
+}

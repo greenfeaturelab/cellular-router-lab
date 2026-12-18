@@ -1,0 +1,50 @@
+{
+	"luci-app-askey-simple": {
+		"description": "Grant UCI and RPC access for Askey Simple Dashboard",
+		"read": {
+			"ubus": {
+				"luci.askey_simple": [
+					"getStatus"
+				],
+				"network.interface.LTE": [
+					"status"
+				],
+				"network.interface.wan": [
+					"status"
+				],
+				"system": [
+					"board",
+					"info"
+				]
+			},
+			"uci": [
+				"askey_simple",
+				"quantenna",
+				"adblock-fast",
+				"https-dns-proxy",
+				"firewall",
+				"dhcp",
+				"network"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.askey_simple": [
+					"setWifi",
+					"setLte",
+					"setProtection",
+					"setExpertMode",
+					"reboot"
+				]
+			},
+			"uci": [
+				"askey_simple",
+				"quantenna",
+				"adblock-fast",
+				"https-dns-proxy",
+				"firewall",
+				"dhcp"
+			]
+		}
+	}
+}

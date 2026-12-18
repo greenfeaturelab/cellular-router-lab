@@ -1,0 +1,7 @@
+#!/bin/sh
+[ "$ACTION" = "add" ] || exit 0
+case "$PRODUCT" in
+    5c6/9025/*|05c6/9025/*)
+        /usr/bin/askey-auto-apn >/dev/null 2>&1 &
+        ;;
+esac

@@ -1,0 +1,13 @@
+{
+	"admin/simple": {
+		"title": "Easy Setup",
+		"order": 5,
+		"action": {
+			"type": "view",
+			"path": "askey-simple/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-askey-simple" ]
+		}
+	}
+}

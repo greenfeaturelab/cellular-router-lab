@@ -1,0 +1,80 @@
+#!/bin/sh
+# Low-fork 45s Travelmate/WAN -> LTE failover watchdog for Askey RTL0082VW.
+
+STATUS_FILE="/tmp/askey_failover_status"
+LTE_DISABLED_FLAG="/etc/askey/lte_disabled"
+LTE_MANUAL_OFF="/etc/askey/lte_manual_off"
+FORCE_LTE_FLAG="/tmp/askey_force_lte"
+FAILOVER_SEC=45
+
+log_msg() { logger -t askey-failover "$1"; }
+
+get_uptime_sec() {
+    local up _
+    read -r up _ < /proc/uptime 2>/dev/null || up=0
+    echo "${up%%.*}"
+}
+
+get_trm_up() { ubus call network.interface.trm_wwan status 2>/dev/null | grep -q '"up": true' && echo 1 || echo 0; }
+get_wan_up() { ubus call network.interface.wan status 2>/dev/null | grep -q '"up": true' && echo 1 || echo 0; }
+
+get_lte_active() {
+    [ -f "$LTE_MANUAL_OFF" ] && { echo 0; return; }
+    local dr
+    dr="$(uci -q get network.LTE.defaultroute 2>/dev/null || echo 1)"
+    [ "$dr" = "0" ] && echo 0 || echo 1
+}
+
+run_daemon() {
+    local pri_down_since=0 last_state="" trm_en lte_act now trm_up wan_up cur_state
+    log_msg "Daemon gestartet (Low-Fork Failover-Watchdog)."
+    trm_en="$(uci -q get travelmate.global.trm_enabled 2>/dev/null || echo 0)"
+    lte_act="$(get_lte_active)"
+    while true; do
+        if [ "$trm_en" != "1" ] || [ -f "$FORCE_LTE_FLAG" ]; then
+            pri_down_since=0
+            [ -f "$LTE_MANUAL_OFF" ] && lte_act=0 || lte_act=1
+            cur_state="0:0:$lte_act:$trm_en"
+            if [ "$cur_state" != "$last_state" ]; then
+                printf 'TIME=%s\nTRM_UP=0\nWAN_UP=0\nLTE_ACTIVE=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$lte_act" > "$STATUS_FILE"
+                last_state="$cur_state"
+            fi
+            sleep 15
+            # Re-read config lazily every idle tick only via fast grep on config file
+            grep -q "option trm_enabled '1'" /etc/config/travelmate 2>/dev/null && trm_en=1 || trm_en=0
+            continue
+        fi
+
+        now="$(get_uptime_sec)"
+        trm_up="$(get_trm_up)"
+        wan_up="$(get_wan_up)"
+        lte_act="$(get_lte_active)"
+
+        if [ "$trm_up" = "1" ] || [ "$wan_up" = "1" ]; then
+            pri_down_since=0
+            if [ "$lte_act" = "1" ] && [ ! -f "$LTE_DISABLED_FLAG" ]; then
+                log_msg "Primaer-Uplink aktiv -> LTE Auto-Standby."
+                /usr/bin/askey-lte-ctl auto-off >/dev/null 2>&1 &
+            fi
+        else
+            [ "$pri_down_since" -eq 0 ] && pri_down_since="$now"
+            if [ $((now - pri_down_since)) -ge "$FAILOVER_SEC" ] && [ "$lte_act" = "0" ] && [ ! -f "$LTE_MANUAL_OFF" ]; then
+                log_msg "Primaer-Uplink seit >=${FAILOVER_SEC}s weg -> LTE Auto-Failover."
+                /usr/bin/askey-lte-ctl auto-on >/dev/null 2>&1 &
+            fi
+        fi
+
+        cur_state="$trm_up:$wan_up:$lte_act:$trm_en"
+        if [ "$cur_state" != "$last_state" ]; then
+            printf 'TIME=%s\nTRM_UP=%s\nWAN_UP=%s\nLTE_ACTIVE=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$trm_up" "$wan_up" "$lte_act" > "$STATUS_FILE"
+            last_state="$cur_state"
+        fi
+        sleep 5
+    done
+}
+
+case "${1:-status}" in
+    daemon) run_daemon ;;
+    status) [ -f "$STATUS_FILE" ] && cat "$STATUS_FILE" || echo "NO_STATUS" ;;
+    *) echo "Usage: $0 {daemon|status}" >&2; exit 1 ;;
+esac

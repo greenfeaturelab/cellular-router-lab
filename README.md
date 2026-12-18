@@ -7,8 +7,25 @@ Hands-on embedded router reverse-engineering, **OpenWrt `25.12.5`** automation, 
 | Module | Device | Status | Highlights |
 |---|---|---|---|
 | **01 (Active)** | **Alcatel LinkHub HUB40 / HH40V** (`QCA9531` + `MDM9207`) | **Production & Verified** | OpenWrt `25.12.5`, Auto-APN (`--prepare`), 8-scenario LED & 45s failover daemon, WPS multi-click, `+113%` throughput tuning |
-| **02 (Planned · Stage 1)** | **Askey `RTL0082VW`** (o2 HomeSpot 2) | **Upcoming Hardware Lab** | `EN751221` + `MDM9635` dual-SoC teardown, `3.3V` UART (`115200 8N1`), `bldr>` bootloader analysis |
-| **03 (Planned · Stage 2)** | **Brovi / Huawei 5G CPE 5s** (`H153-381`) | **Upcoming Security Audit** | Balong 5000 + Gigahome Wi-Fi 6 teardown, `1.8V` UART capture, Secure Boot & API surface review |
+| **02 (Active · Slot-0 Verified)** | **Askey `RTL0082VW`** (`REV5`) | **OpenWrt `main` (`Linux 6.18`)** | [`docs/askey-rtl0082vw.html`](docs/askey-rtl0082vw.html) · `EN7526F` + `MDM9635` + `QT5GA-AX`, `free bootbase` TRX (`0x80002000`), `luci-app-askey-simple`, `-90.9%` fork trim, `UDP/69=0` |
+| **03 (Planned · Stage 2)** | **Brovi / Huawei 5G CPE 5s** (`H153-381`) | **Upcoming Security Audit** | Passive HiLink API / port & update container analysis, chipset & Secure Boot surface review |
+
+---
+
+## Why This Matters — Closing the EOL Security Gap
+
+Hardware routinely lasts a decade, while vendor security support ends after only a few years. That End-of-Life (EOL) gap hits households, schools, medical practices, SMEs, and critical infrastructure (KRITIS) alike—where budgets and procurement cycles cannot replace working infrastructure every 3–5 years.
+
+**`GreenFeatureGemLab`** documents a reproducible *Defense-by-Attack* & open-source enablement approach: audit real hardware & firmware boundaries first, replace unmaintained vendor firmware or lock down attack surfaces with open-source tooling (OpenWrt, DNS-over-HTTPS, firewall segmentation, least-privilege daemons), and verify every improvement with measurable **Before / After** evidence.
+
+### Verified Before / After Evidence (`Module 01` & `Module 02`)
+
+| Audit / Engineering Target | Before (Stock / Untrimmed) | After (`GreenFeatureGemLab`) |
+|---|---|---|
+| **Alcatel HH40V (`ath79` / `MDM9207`)** | Closed stock firmware (`HH40_LI_02.00_09`), `162` forks/10s, no `flow_offloading`, manual APN resets | OpenWrt `25.12.5` via config backup exploit (no UART), `+113%` client throughput (`782 KB/s → 1.67 MB/s`), `~75%` fewer daemon forks (`162 → 41`), DoH + AdBlock-Fast |
+| **Askey `RTL0082VW` (`en751221` / `QT5GA-AX`)** | Closed vendor dual-slot image (`tclinux` without SSH), open `UDP/69` TFTP daemon, `33` idle forks/10s | OpenWrt `main` (`6.18.66`) cold-booting from Slot 0 (`free bootbase`), untouched Slot 1 fallback, `atftpd` auto-stopped (`UDP/69=0`), `-90.9%` idle forks (`33 → 3`), `0` JFFS2 ECC errors |
+
+> **Scope & Responsibility:** All reverse-engineering, flashing, and penetration tests in this repository are conducted exclusively on isolated, self-owned lab hardware. No proprietary vendor firmware blobs, private keys, or personal credentials are published here.
 
 ---
 
